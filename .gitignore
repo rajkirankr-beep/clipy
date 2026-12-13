@@ -1,5 +1,38 @@
-__pycache__/
-*.py[cod]
+# Python & Virtual Environments
 .venv/
 venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Node & Expo (Mobile)
+node_modules/
+.expo/
+.expo-shared/
+dist/
+web-build/
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+
+# Environment & Local Secrets
 .env
+.env.local
+.env.*.local
+*.pem
+*.crt
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
