@@ -1,15 +1,18 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   FlatList,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
+  Pressable,
   SafeAreaView,
   StatusBar,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
-  TouchableOpacity,
   View,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
@@ -32,13 +35,35 @@ interface ClipItem {
 
 const STORAGE_KEY = 'clipy_server_config_v2';
 
+const THEME_KEY = 'clipy_theme';
+
+// accent fills buttons and the switch; accentText is for accent-coloured words
+const themes = {
+  dark: {
+    bg: '#000000', surface: '#161616', line: '#262626', text: '#EDEDED', muted: '#8A8A8A',
+    ok: '#4ADE80', warn: '#F87171', accent: '#F2A93B', accentText: '#F2A93B', onAccent: '#1A1100',
+  },
+  light: {
+    bg: '#FFFFFF', surface: '#F2F2F2', line: '#E2E2E2', text: '#141414', muted: '#666666',
+    ok: '#15803D', warn: '#C62828', accent: '#F2A93B', accentText: '#8A5700', onAccent: '#1A1100',
+  },
+};
+
+const formatTime = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
 export default function App() {
+  const [isDark, setIsDark] = useState(true);
+  const color = isDark ? themes.dark : themes.light;
+  const styles = useMemo(() => makeStyles(color), [color]);
+
   const [config, setConfig] = useState<ServerConfig | null>(null);
   const [loadingConfig, setLoadingConfig] = useState(true);
   const [connected, setConnected] = useState(false);
   const [statusText, setStatusText] = useState('Not paired');
   const [history, setHistory] = useState<ClipItem[]>([]);
   const [draftText, setDraftText] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannedLock, setScannedLock] = useState(false);
@@ -46,6 +71,7 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSyncedTextRef = useRef<string>('');
 
   // Load saved pairing credentials on launch
@@ -53,9 +79,7 @@ export default function App() {
     (async () => {
       try {
         const saved = await SecureStore.getItemAsync(STORAGE_KEY);
-        if (saved) {
-          setConfig(JSON.parse(saved));
-        }
+        if (saved) setConfig(JSON.parse(saved));
       } catch (err) {
         console.warn('Failed to load saved config:', err);
       } finally {
@@ -63,6 +87,19 @@ export default function App() {
       }
     })();
   }, []);
+
+  useEffect(() => {
+    SecureStore.getItemAsync(THEME_KEY)
+      .then((saved) => saved && setIsDark(saved === 'dark'))
+      .catch((err) => console.warn('Failed to load theme:', err));
+  }, []);
+
+  const toggleTheme = (dark: boolean) => {
+    setIsDark(dark);
+    SecureStore.setItemAsync(THEME_KEY, dark ? 'dark' : 'light').catch((err) =>
+      console.warn('Failed to save theme:', err)
+    );
+  };
 
   // Manage WebSocket connection & auto-reconnect
   useEffect(() => {
@@ -80,14 +117,14 @@ export default function App() {
         config.token
       )}&device=android`;
 
-      setStatusText(`Connecting to ${config.host}...`);
+      setStatusText(`Connecting to ${config.host}`);
       const ws = new WebSocket(url);
       wsRef.current = ws;
 
       ws.onopen = () => {
         if (!isMounted) return;
         setConnected(true);
-        setStatusText(`Connected • ${config.host} (${config.ip})`);
+        setStatusText(`Connected to ${config.host}`);
       };
 
       ws.onmessage = async (event) => {
@@ -111,17 +148,17 @@ export default function App() {
 
       ws.onerror = () => {
         if (!isMounted) return;
-        setStatusText('Connection error — retrying...');
+        setStatusText('Connection failed, retrying');
       };
 
       ws.onclose = (ev) => {
         if (!isMounted) return;
         setConnected(false);
         if (ev.code === 1008) {
-          setStatusText('Invalid token — scan QR again');
+          setStatusText('Pairing expired. Scan the QR again.');
           return;
         }
-        setStatusText('Disconnected — reconnecting in 3s...');
+        setStatusText('Reconnecting');
         reconnectTimerRef.current = setTimeout(connect, 3000);
       };
     };
@@ -138,58 +175,53 @@ export default function App() {
     };
   }, [config]);
 
-  const sendClipToDesktop = useCallback(
-    async (text: string) => {
-      const cleaned = text.trim();
-      if (!cleaned) {
-        Alert.alert('Empty', 'Nothing to send.');
-        return;
-      }
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-        Alert.alert('Offline', 'Not connected to your desktop server.');
-        return;
-      }
+  const sendClipToDesktop = useCallback(async (text: string) => {
+    if (!text.trim()) return false;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      Alert.alert('Not connected', 'Check that the server is running on your computer.');
+      return false;
+    }
 
-      lastSyncedTextRef.current = text;
-      wsRef.current.send(JSON.stringify({ type: 'clip', text }));
+    lastSyncedTextRef.current = text;
+    wsRef.current.send(JSON.stringify({ type: 'clip', text }));
 
-      const optimistic: ClipItem = {
-        id: `${Date.now()}`,
-        text,
-        source: 'android',
-        timestamp: Date.now() / 1000,
-      };
-      setHistory((prev) => [optimistic, ...prev].slice(0, 20));
-    },
-    []
-  );
+    const optimistic: ClipItem = {
+      id: `${Date.now()}`,
+      text,
+      source: 'android',
+      timestamp: Date.now() / 1000,
+    };
+    setHistory((prev) => [optimistic, ...prev].slice(0, 20));
+    return true;
+  }, []);
 
-  const handleSendPhoneClipboard = async () => {
+  // One button: sends the typed text, or the phone clipboard if the box is empty
+  const handleSend = async () => {
+    if (draftText.trim()) {
+      if (await sendClipToDesktop(draftText)) setDraftText('');
+      return;
+    }
     const clip = await Clipboard.getStringAsync();
-    if (!clip) {
-      Alert.alert('Clipboard Empty', 'Copy some text on your phone first.');
+    if (!clip.trim()) {
+      Alert.alert('Nothing to send', 'Copy or type some text first.');
       return;
     }
     await sendClipToDesktop(clip);
   };
 
-  const handleSendDraft = async () => {
-    if (!draftText.trim()) return;
-    await sendClipToDesktop(draftText);
-    setDraftText('');
-  };
-
-  const handleCopyItem = async (text: string) => {
-    lastSyncedTextRef.current = text;
-    await Clipboard.setStringAsync(text);
-    Alert.alert('Copied', 'Snippet copied to phone clipboard.');
+  const handleCopyItem = async (item: ClipItem) => {
+    lastSyncedTextRef.current = item.text;
+    await Clipboard.setStringAsync(item.text);
+    setCopiedId(item.id);
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopiedId(null), 1500);
   };
 
   const openScanner = async () => {
     if (!permission?.granted) {
       const res = await requestPermission();
       if (!res.granted) {
-        Alert.alert('Camera Needed', 'Allow camera access to scan the terminal QR.');
+        Alert.alert('Camera needed', 'Allow camera access to scan the QR code.');
         return;
       }
     }
@@ -204,7 +236,7 @@ export default function App() {
     try {
       const parsed = JSON.parse(data);
       if (parsed.app !== 'clipy' || !parsed.ip || !parsed.port || !parsed.token) {
-        throw new Error('Not a valid clipy v2 QR code.');
+        throw new Error('This is not a clipy pairing code.');
       }
       const nextConfig: ServerConfig = {
         host: parsed.host || 'Desktop',
@@ -216,133 +248,167 @@ export default function App() {
       setConfig(nextConfig);
       setScannerOpen(false);
     } catch (err: any) {
-      Alert.alert('Invalid QR', err?.message || 'Could not read pairing QR code.', [
-        { text: 'Try Again', onPress: () => setScannedLock(false) },
+      Alert.alert('Could not pair', err?.message || 'Could not read the QR code.', [
+        { text: 'Try again', onPress: () => setScannedLock(false) },
       ]);
     }
   };
 
-  const handleUnpair = async () => {
+  const unpair = async () => {
     await SecureStore.deleteItemAsync(STORAGE_KEY);
     setConfig(null);
     setHistory([]);
   };
 
+  const openDeviceMenu = () => {
+    if (!config) return;
+    Alert.alert(config.host, config.ip, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Unpair', style: 'destructive', onPress: unpair },
+      { text: 'Scan again', onPress: openScanner },
+    ]);
+  };
+
   if (loadingConfig) {
     return (
-      <SafeAreaView style={styles.center}>
-        <ActivityIndicator size="large" color="#E2FF32" />
-      </SafeAreaView>
+      <View style={styles.center}>
+        <ActivityIndicator color={color.text} />
+      </View>
     );
   }
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#101214" />
+    <SafeAreaView style={styles.screen}>
+      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
 
-      {/* Header */}
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.title}>clipy</Text>
-          <View style={styles.statusRow}>
-            <View
-              style={[
-                styles.dot,
-                { backgroundColor: connected ? '#E2FF32' : '#FF5252' },
-              ]}
-            />
-            <Text style={styles.statusText}>{statusText}</Text>
+      <KeyboardAvoidingView style={styles.flex} behavior="padding">
+        <View style={styles.header}>
+          <View style={styles.flex}>
+            <Text style={styles.title}>clipy</Text>
+            <View style={styles.statusRow}>
+              <View
+                style={[
+                  styles.dot,
+                  { backgroundColor: connected ? color.ok : config ? color.warn : color.muted },
+                ]}
+              />
+              <Text style={styles.muted}>{statusText}</Text>
+            </View>
           </View>
+          <View style={styles.themeToggle}>
+            <Text style={styles.muted}>Dark</Text>
+            <Switch
+              value={isDark}
+              onValueChange={toggleTheme}
+              trackColor={{ false: color.line, true: color.accent }}
+              thumbColor="#FFFFFF"
+              accessibilityLabel="Dark mode"
+            />
+          </View>
+          {config && (
+            <Pressable onPress={openDeviceMenu} hitSlop={12} accessibilityRole="button">
+              <Text style={styles.link}>Device</Text>
+            </Pressable>
+          )}
         </View>
 
-        <TouchableOpacity style={styles.scanBtn} onPress={openScanner}>
-          <Text style={styles.scanBtnText}>{config ? 'Re-Pair' : 'Scan QR'}</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Primary One-Tap Clipboard Push */}
-      <TouchableOpacity
-        style={[styles.primaryBtn, !connected && styles.disabledBtn]}
-        onPress={handleSendPhoneClipboard}
-        disabled={!connected}
-      >
-        <Text style={styles.primaryBtnText}>Send Phone Clipboard → PC</Text>
-      </TouchableOpacity>
-
-      {/* Quick Text / Snippet Box */}
-      <View style={styles.inputRow}>
-        <TextInput
-          style={styles.input}
-          placeholder="Type or paste snippet to push..."
-          placeholderTextColor="#6E7681"
-          value={draftText}
-          onChangeText={setDraftText}
-          multiline
-        />
-        <TouchableOpacity
-          style={[styles.sendSmallBtn, !connected && styles.disabledBtn]}
-          onPress={handleSendDraft}
-          disabled={!connected}
-        >
-          <Text style={styles.sendSmallBtnText}>Push</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* History List */}
-      <View style={styles.listHeader}>
-        <Text style={styles.sectionTitle}>Synced Clips ({history.length})</Text>
-        {config && (
-          <TouchableOpacity onPress={handleUnpair}>
-            <Text style={styles.unpairText}>Unpair</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-
-      <FlatList
-        data={history}
-        keyExtractor={(item, idx) => `${item.id}-${idx}`}
-        contentContainerStyle={styles.listContent}
-        ListEmptyComponent={
-          <Text style={styles.emptyText}>
-            {config
-              ? 'Copy anything on your PC—it will appear here automatically.'
-              : 'Tap "Scan QR" and point your camera at the Python terminal.'}
-          </Text>
-        }
-        renderItem={({ item }) => (
-          <TouchableOpacity
-            style={styles.card}
-            onPress={() => handleCopyItem(item.text)}
-          >
-            <View style={styles.cardMeta}>
-              <Text style={styles.badge}>{item.source.toUpperCase()}</Text>
-              <Text style={styles.tapHint}>Tap to copy</Text>
-            </View>
-            <Text style={styles.clipText} numberOfLines={5}>
-              {item.text}
+        {!config ? (
+          <View style={styles.pairing}>
+            <Text style={styles.pairTitle}>Pair with your computer</Text>
+            <Text style={[styles.muted, styles.centerText]}>
+              Start the clipy server, then scan the QR code shown in the terminal.
             </Text>
-          </TouchableOpacity>
-        )}
-      />
+            <Pressable
+              style={({ pressed }) => [styles.button, pressed && styles.pressed]}
+              onPress={openScanner}
+              accessibilityRole="button"
+            >
+              <Text style={styles.buttonText}>Scan QR code</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <>
+            <FlatList
+              style={styles.flex}
+              data={history}
+              keyExtractor={(item, idx) => `${item.id}-${idx}`}
+              keyboardShouldPersistTaps="handled"
+              ItemSeparatorComponent={() => <View style={styles.separator} />}
+              ListEmptyComponent={
+                <Text style={[styles.muted, styles.centerText, styles.empty]}>
+                  Text you copy on your computer shows up here.
+                </Text>
+              }
+              renderItem={({ item }) => (
+                <Pressable
+                  style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
+                  onPress={() => handleCopyItem(item)}
+                  accessibilityHint="Copies this text"
+                >
+                  <Text style={styles.clipText} numberOfLines={3}>
+                    {item.text}
+                  </Text>
+                  <Text style={[styles.meta, copiedId === item.id && styles.copied]}>
+                    {copiedId === item.id
+                      ? 'Copied'
+                      : `From ${item.source === 'android' ? 'phone' : 'computer'}, ${formatTime(
+                          item.timestamp
+                        )}`}
+                  </Text>
+                </Pressable>
+              )}
+            />
 
-      {/* QR Scanner Modal */}
-      <Modal visible={scannerOpen} animationType="slide">
-        <View style={styles.scannerContainer}>
+            <View style={styles.composer}>
+              <TextInput
+                style={styles.input}
+                placeholder="Type a message"
+                placeholderTextColor={color.muted}
+                value={draftText}
+                onChangeText={setDraftText}
+                multiline
+              />
+              <Pressable
+                style={({ pressed }) => [
+                  styles.button,
+                  pressed && styles.pressed,
+                  !connected && styles.disabled,
+                ]}
+                onPress={handleSend}
+                disabled={!connected}
+                accessibilityRole="button"
+              >
+                <Text style={styles.buttonText}>
+                  {draftText.trim() ? 'Send' : 'Send clipboard'}
+                </Text>
+              </Pressable>
+            </View>
+          </>
+        )}
+      </KeyboardAvoidingView>
+
+      <Modal
+        visible={scannerOpen}
+        animationType="slide"
+        onRequestClose={() => setScannerOpen(false)}
+      >
+        <View style={styles.scanner}>
           <CameraView
-            style={StyleSheet.absoluteFillObject}
+            style={StyleSheet.absoluteFill}
             facing="back"
             barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
             onBarcodeScanned={scannedLock ? undefined : handleBarcodeScanned}
           />
           <View style={styles.scannerOverlay}>
-            <Text style={styles.scannerTitle}>Scan clipy Terminal QR</Text>
-            <View style={styles.reticle} />
-            <TouchableOpacity
-              style={styles.cancelBtn}
+            <Text style={styles.scannerTitle}>Point at the QR code</Text>
+            <View style={styles.frame} />
+            <Pressable
+              style={({ pressed }) => [styles.button, pressed && styles.pressed]}
               onPress={() => setScannerOpen(false)}
+              accessibilityRole="button"
             >
-              <Text style={styles.cancelBtnText}>Cancel</Text>
-            </TouchableOpacity>
+              <Text style={styles.buttonText}>Cancel</Text>
+            </Pressable>
           </View>
         </View>
       </Modal>
@@ -350,189 +416,75 @@ export default function App() {
   );
 }
 
-const styles = StyleSheet.create({
-  center: {
+const makeStyles = (color: typeof themes.dark) => StyleSheet.create({
+  flex: { flex: 1 },
+  center: { flex: 1, backgroundColor: color.bg, alignItems: 'center', justifyContent: 'center' },
+  centerText: { textAlign: 'center', lineHeight: 20 },
+  screen: {
     flex: 1,
-    backgroundColor: '#101214',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  container: {
-    flex: 1,
-    backgroundColor: '#101214',
-    paddingHorizontal: 16,
-    paddingTop: 12,
+    backgroundColor: color.bg,
+    paddingTop: Platform.OS === 'android' ? StatusBar.currentHeight : 0,
   },
   header: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 16,
+    paddingHorizontal: 20,
+    paddingVertical: 16,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: color.line,
   },
-  title: {
-    color: '#F0F6FC',
-    fontSize: 26,
-    fontWeight: '700',
-    letterSpacing: -0.5,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 4,
-  },
-  dot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    marginRight: 6,
-  },
-  statusText: {
-    color: '#8B949E',
-    fontSize: 12,
-  },
-  scanBtn: {
-    backgroundColor: '#1B2024',
-    borderWidth: 1,
-    borderColor: '#30363D',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 8,
-  },
-  scanBtnText: {
-    color: '#E2FF32',
-    fontWeight: '600',
-    fontSize: 13,
-  },
-  primaryBtn: {
-    backgroundColor: '#E2FF32',
-    paddingVertical: 14,
-    borderRadius: 10,
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  disabledBtn: {
-    opacity: 0.4,
-  },
-  primaryBtnText: {
-    color: '#101214',
-    fontWeight: '700',
-    fontSize: 15,
-  },
-  inputRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 18,
-  },
-  input: {
-    flex: 1,
-    backgroundColor: '#161B22',
-    borderWidth: 1,
-    borderColor: '#30363D',
-    borderRadius: 10,
-    color: '#F0F6FC',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    maxHeight: 90,
-    fontSize: 14,
-  },
-  sendSmallBtn: {
-    backgroundColor: '#21262D',
-    borderWidth: 1,
-    borderColor: '#30363D',
-    borderRadius: 10,
+  title: { color: color.text, fontSize: 22, fontWeight: '600' },
+  statusRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4 },
+  dot: { width: 7, height: 7, borderRadius: 4, marginRight: 8 },
+  muted: { color: color.muted, fontSize: 13 },
+  link: { color: color.accentText, fontWeight: '600', fontSize: 14 },
+  pairing: { flex: 1, justifyContent: 'center', paddingHorizontal: 32, gap: 12 },
+  pairTitle: { color: color.text, fontSize: 18, fontWeight: '600', textAlign: 'center' },
+  empty: { marginTop: 64, paddingHorizontal: 32 },
+  row: { paddingHorizontal: 20, paddingVertical: 14 },
+  rowPressed: { backgroundColor: color.surface },
+  separator: { height: StyleSheet.hairlineWidth, backgroundColor: color.line, marginLeft: 20 },
+  clipText: { color: color.text, fontSize: 15, lineHeight: 21 },
+  meta: { color: color.muted, fontSize: 12, marginTop: 6 },
+  copied: { color: color.accentText },
+  composer: {
     paddingHorizontal: 16,
-    justifyContent: 'center',
-  },
-  sendSmallBtnText: {
-    color: '#F0F6FC',
-    fontWeight: '600',
-  },
-  listHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 10,
-  },
-  sectionTitle: {
-    color: '#8B949E',
-    fontSize: 12,
-    fontWeight: '600',
-    textTransform: 'uppercase',
-    letterSpacing: 0.8,
-  },
-  unpairText: {
-    color: '#FF7B72',
-    fontSize: 12,
-  },
-  listContent: {
+    paddingTop: 12,
     paddingBottom: 24,
     gap: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: color.line,
   },
-  emptyText: {
-    color: '#6E7681',
-    textAlign: 'center',
-    marginTop: 40,
-    fontSize: 14,
-    lineHeight: 20,
+  input: {
+    backgroundColor: color.surface,
+    borderRadius: 12,
+    color: color.text,
+    fontSize: 15,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    maxHeight: 110,
   },
-  card: {
-    backgroundColor: '#161B22',
-    borderWidth: 1,
-    borderColor: '#30363D',
-    borderRadius: 10,
-    padding: 12,
+  button: {
+    backgroundColor: color.accent,
+    borderRadius: 12,
+    paddingVertical: 14,
+    paddingHorizontal: 24,
+    alignItems: 'center',
   },
-  cardMeta: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 6,
-  },
-  badge: {
-    color: '#E2FF32',
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-  },
-  tapHint: {
-    color: '#6E7681',
-    fontSize: 11,
-  },
-  clipText: {
-    color: '#E6EDF3',
-    fontSize: 13,
-    lineHeight: 19,
-  },
-  scannerContainer: {
-    flex: 1,
-    backgroundColor: '#000',
+  buttonText: { color: color.onAccent, fontSize: 15, fontWeight: '600' },
+  pressed: { opacity: 0.75 },
+  disabled: { opacity: 0.35 },
+  scanner: { flex: 1, backgroundColor: '#000000' },
+  themeToggle: { flexDirection: 'row', alignItems: 'center', gap: 6, marginRight: 16 },
+  scannerTitle: {
+    color: '#FFFFFF', fontSize: 18, fontWeight: '600',
+    backgroundColor: 'rgba(0,0,0,0.6)', paddingHorizontal: 16, paddingVertical: 8, borderRadius: 8,
   },
   scannerOverlay: {
     flex: 1,
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 60,
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    paddingVertical: 64,
   },
-  scannerTitle: {
-    color: '#FFF',
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  reticle: {
-    width: 240,
-    height: 240,
-    borderWidth: 2,
-    borderColor: '#E2FF32',
-    borderRadius: 16,
-  },
-  cancelBtn: {
-    backgroundColor: '#161B22',
-    paddingHorizontal: 28,
-    paddingVertical: 12,
-    borderRadius: 10,
-  },
-  cancelBtnText: {
-    color: '#FFF',
-    fontWeight: '600',
-  },
+  frame: { width: 240, height: 240, borderWidth: 2, borderColor: color.accent, borderRadius: 20 },
 });
