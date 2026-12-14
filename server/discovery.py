@@ -1,6 +1,7 @@
 import json
 import socket
 import qrcode
+from PIL import Image
 from zeroconf import IPVersion, ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
 
@@ -15,6 +16,33 @@ def get_lan_ip() -> str:
         return "127.0.0.1"
     finally:
         sock.close()
+
+
+def build_pairing_payload(port: int, token: str, service_name: str | None = None) -> dict:
+    hostname = socket.gethostname()
+    return {
+        "app": "clipy",
+        "v": 2,
+        "host": hostname,
+        "ip": get_lan_ip(),
+        "port": port,
+        "token": token,
+        "service": service_name or f"clipy-{hostname}",
+    }
+
+
+def generate_qr_pil_image(port: int, token: str, box_size: int = 8) -> Image.Image:
+    """Render a crisp PIL Image of the pairing QR code for the Tkinter popup."""
+    payload = json.dumps(build_pairing_payload(port, token), separators=(",", ":"))
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=box_size,
+        border=2,
+    )
+    qr.add_data(payload)
+    qr.make(fit=True)
+    return qr.make_image(fill_color="#101214", back_color="#FFFFFF").convert("RGB")
 
 
 class ClipyDiscovery:
@@ -48,35 +76,3 @@ class ClipyDiscovery:
         if self.aiozc and self.info:
             await self.aiozc.async_unregister_service(self.info)
             await self.aiozc.async_close()
-
-    def print_pairing_qr(self) -> None:
-        payload = json.dumps(
-            {
-                "app": "clipy",
-                "v": 2,
-                "host": self.hostname,
-                "ip": self.ip,
-                "port": self.port,
-                "token": self.token,
-                "service": self.service_name,
-            },
-            separators=(",", ":"),
-        )
-
-        qr = qrcode.QRCode(
-            version=1,
-            error_correction=qrcode.constants.ERROR_CORRECT_L,
-            box_size=1,
-            border=2,
-        )
-        qr.add_data(payload)
-        qr.make(fit=True)
-
-        print("\n" + "=" * 54)
-        print(f"  CLIPY v2 SERVER  |  {self.hostname} ({self.ip}:{self.port})")
-        print(f"  mDNS Service     |  {self.service_name}.{self.service_type}")
-        print(f"  Session Token    |  {self.token}")
-        print("=" * 54)
-        qr.print_ascii(invert=True)
-        print("  Scan this QR code in the clipy Android app to pair.")
-        print("=" * 54 + "\n")

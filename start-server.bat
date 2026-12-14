@@ -1,12 +1,15 @@
 @echo off
 cd /d "%~dp0server"
-if not exist ".venv\Scripts\activate.bat" (
+
+if not exist ".venv\Scripts\python.exe" (
     echo Creating Python virtual environment...
     py -m venv .venv
-    call .venv\Scripts\activate.bat
-    pip install -r requirements.txt
-) else (
-    call .venv\Scripts\activate.bat
 )
-python main.py
-pause
+
+".venv\Scripts\python.exe" -c "import pystray, PIL, fastapi, zeroconf, qrcode, pyperclip" 2>nul
+if errorlevel 1 (
+    echo Installing missing clipy dependencies...
+    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+)
+
+start "" ".venv\Scripts\pythonw.exe" tray.py

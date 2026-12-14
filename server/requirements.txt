@@ -2,4 +2,6 @@ fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 pyperclip>=1.9.0
 zeroconf>=0.136.0
-qrcode>=8.0
+qrcode[pil]>=8.0
+pystray>=0.19.5
+Pillow>=11.0.0

@@ -3,7 +3,6 @@ import hashlib
 import hmac
 import json
 import os
-import secrets
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -13,12 +12,14 @@ import pyperclip
 import uvicorn
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect, status
 
+from config import load_or_create_config
 from discovery import ClipyDiscovery
 
-PORT = int(os.getenv("CLIPY_PORT", "8765"))
-POLL_INTERVAL = 0.4  # seconds
+_CFG = load_or_create_config()
+PORT = int(_CFG["port"])
+SESSION_TOKEN = str(_CFG["token"])
+POLL_INTERVAL = 0.4
 MAX_HISTORY = 20
-SESSION_TOKEN = os.getenv("CLIPY_TOKEN") or secrets.token_urlsafe(24)
 
 
 @dataclass
@@ -38,12 +39,12 @@ class ConnectionManager:
         self.active: set[WebSocket] = set()
         self.history: deque[ClipItem] = deque(maxlen=MAX_HISTORY)
         self.last_hash: str = ""
+        self.paused: bool = False
         self._lock = asyncio.Lock()
 
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
         self.active.add(ws)
-        # Send current history snapshot on connect
         await ws.send_json(
             {
                 "type": "history",
@@ -57,7 +58,7 @@ class ConnectionManager:
     async def broadcast_clip(
         self, text: str, source: str, exclude: WebSocket | None = None
     ) -> None:
-        if not text:
+        if not text or self.paused:
             return
 
         digest = content_hash(text)
@@ -66,7 +67,6 @@ class ConnectionManager:
                 return
             self.last_hash = digest
 
-            # Update local desktop clipboard if the clip came from mobile
             if source != "desktop":
                 try:
                     await asyncio.to_thread(pyperclip.copy, text)
@@ -99,7 +99,6 @@ manager = ConnectionManager()
 
 
 async def watch_desktop_clipboard(stop_event: asyncio.Event) -> None:
-    # Seed initial clipboard so startup doesn't unexpectedly push old data
     try:
         initial = await asyncio.to_thread(pyperclip.paste)
         if initial:
@@ -109,9 +108,10 @@ async def watch_desktop_clipboard(stop_event: asyncio.Event) -> None:
 
     while not stop_event.is_set():
         try:
-            current = await asyncio.to_thread(pyperclip.paste)
-            if current and content_hash(current) != manager.last_hash:
-                await manager.broadcast_clip(current, source="desktop")
+            if not manager.paused:
+                current = await asyncio.to_thread(pyperclip.paste)
+                if current and content_hash(current) != manager.last_hash:
+                    await manager.broadcast_clip(current, source="desktop")
         except pyperclip.PyperclipException:
             pass
         except asyncio.CancelledError:
@@ -126,7 +126,6 @@ async def watch_desktop_clipboard(stop_event: asyncio.Event) -> None:
 async def lifespan(app: FastAPI):
     discovery = ClipyDiscovery(port=PORT, token=SESSION_TOKEN)
     await discovery.start()
-    discovery.print_pairing_qr()
 
     stop_event = asyncio.Event()
     watcher_task = asyncio.create_task(watch_desktop_clipboard(stop_event))
@@ -142,12 +141,16 @@ async def lifespan(app: FastAPI):
         await discovery.stop()
 
 
-app = FastAPI(title="clipy-server", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="clipy-server", version="2.1.0", lifespan=lifespan)
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "clients": len(manager.active)}
+    return {
+        "status": "ok",
+        "clients": len(manager.active),
+        "paused": manager.paused,
+    }
 
 
 @app.websocket("/ws")
@@ -161,8 +164,6 @@ async def websocket_endpoint(
         return
 
     await manager.connect(ws)
-    print(f"[ws] connected: {device} ({len(manager.active)} active)")
-
     try:
         while True:
             raw = await ws.receive_text()
@@ -177,17 +178,11 @@ async def websocket_endpoint(
                 await ws.send_json({"type": "pong", "ts": time.time()})
     except WebSocketDisconnect:
         pass
-    except Exception as exc:
-        print(f"[ws] error ({device}): {exc}")
+    except Exception:
+        pass
     finally:
         manager.disconnect(ws)
-        print(f"[ws] disconnected: {device} ({len(manager.active)} active)")
 
 
 if __name__ == "__main__":
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=PORT,
-        log_level="warning",
-    )
+    uvicorn.run("main:app", host="0.0.0.0", port=PORT, log_level="warning")
